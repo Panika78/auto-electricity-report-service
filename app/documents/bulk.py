@@ -18,7 +18,7 @@ from typing import Mapping
 
 from app.core.service import CalculationService
 
-from .common import snapshot_for_rendering
+from .common import snapshot_for_rendering, validate_signature_choices
 from .export import (
     _INVALID_WINDOWS, _LINK_UNSUPPORTED, _RENDERERS, _identity,
     _is_reserved_windows_name, _sha256_file, _unlink_if_owned, ExportError, safe_filename,
@@ -214,6 +214,7 @@ def export_bulk_zip(service: CalculationService, year: int, month: int,
     On a failed SQLite confirmation the published ZIP is NOT rolled back.
     Document kinds omitted from include_signature use the configured signature.
     """
+    signature_choices = validate_signature_choices(include_signature)
     if not kinds or len(kinds) != len(set(kinds)) or any(k not in _RENDERERS for k in kinds):
         raise ValueError("Выберите акт, счёт или оба вида документов без повторов.")
     target = Path(path).expanduser().absolute()
@@ -221,7 +222,6 @@ def export_bulk_zip(service: CalculationService, year: int, month: int,
     if overwrite and not target.exists():
         raise FileNotFoundError("Исходный ZIP для замены больше не существует.")
     old_fingerprint = _file_fingerprint(target) if overwrite else None
-    signature_choices = include_signature or {}
     candidates = service.bulk_candidates(year, month)
     result = BulkExportResult(skipped=list(candidates["skipped"]))
     prepared: list[tuple[str, bytes]] = []

@@ -20,7 +20,7 @@ from typing import Callable, Mapping
 from app.core.service import CalculationService
 
 from .act import render_act
-from .common import snapshot_for_rendering
+from .common import snapshot_for_rendering, validate_signature_choice, validate_signature_choices
 from .invoice import render_invoice
 
 _RENDERERS = {"act": render_act, "invoice": render_invoice}
@@ -406,6 +406,7 @@ def export_document(service: CalculationService, calculation_id: int, kind: str,
     successful SQLite update is never undone because a backup cannot be deleted.
     Set include_signature=False to omit the configured signature image.
     """
+    validate_signature_choice(include_signature)
     if cancelled:
         raise ExportCancelled("Экспорт отменён до создания документа.")
     if kind not in _RENDERERS:
@@ -460,6 +461,8 @@ def export_document(service: CalculationService, calculation_id: int, kind: str,
         # If stat fails here, ownership is UNKNOWN: never restore by replacing
         # the target, even if the previous file has a valid backup.
         published_identity = _identity(target)
+        if not _is_published_pdf(target, published_identity, published_digest):
+            raise ExportError("Опубликованный PDF изменён; содержимое файла не подтверждено.")
         service.mark_document_generated(document["id"], expected_revision=snapshot["revision"])
         marked = True
     except BaseException as exc:
@@ -562,7 +565,7 @@ def export_documents(service: CalculationService, calculation_id: int,
     immediately before each publication to limit filesystem TOCTOU windows.
     Document kinds omitted from include_signature use the configured signature.
     """
-    signature_choices = include_signature or {}
+    signature_choices = validate_signature_choices(include_signature)
     result = ExportBatchResult()
     normalized = {kind: Path(path).expanduser().absolute() for kind, path in paths.items()}
     _assert_unique_destinations(normalized)

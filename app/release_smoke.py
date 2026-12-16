@@ -6,17 +6,35 @@ use of the customer's database. All records, PDFs and images are synthetic.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import traceback
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from app.app_icon import load_application_icon
 from app.version import APP_VERSION
 from app.core.service import CalculationService
 from app.data import database as db
-from app.documents import export_bulk_zip, export_document
 from app.qa_profile import validate_qa_profile, validate_qa_result_path
+
+
+def _verify_pdf_images(pdf: bytes, *, signed: bool) -> None:
+    if not pdf.startswith(b"%PDF-") or len(pdf) < 1000:
+        raise AssertionError("Не создан корректный PDF.")
+    # ReportLab writes image XObject dictionaries in clear text. The two
+    # synthetic RGB fixtures have different dimensions and no transparency mask.
+    images = []
+    for image in re.finditer(rb"<<([^<>]*/Subtype\s*/Image\b[^<>]*)>>", pdf):
+        size = tuple(int(re.search(rb"/" + key + rb"\s+(\d+)", image[1])[1])
+                     for key in (b"Width", b"Height"))
+        images.append(size)
+    expected = [(12, 12)]
+    if signed:
+        expected.append((16, 8))
+    if sorted(images) != sorted(expected):
+        raise AssertionError(f"Неверные изображения PDF: {images}, ожидались {expected}.")
 
 
 def _probe() -> str:
@@ -25,13 +43,12 @@ def _probe() -> str:
     root = validate_qa_profile()
     expected = root / "ElectricityReports" / "app.db"
 
-    from PySide6.QtCore import QSettings
+    from PySide6.QtCore import QDate, QSettings
     from PySide6.QtGui import QImage
-    from PySide6.QtWidgets import QApplication
-    from app.ui.common import import_image
+    from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QPushButton
+    from app.ui.common import appearance_settings, import_image, read_appearance
+    from app.ui.forms import BulkExportDialog, ExportDialog
     from app.ui.main_window import MainWindow
-
-    from app.ui.common import appearance_settings, read_appearance
 
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("контакт")
@@ -75,15 +92,19 @@ def _probe() -> str:
             tenant["id"], 2026, 10, start_reading="100.125", end_reading="109.625"
         )
         with tempfile.TemporaryDirectory(prefix="kontakt-image-") as temp:
-            image_path = Path(temp) / "synthetic.png"
-            image = QImage(10, 10, QImage.Format.Format_RGB32)
-            image.fill(0xFFFFFFFF)
-            if not image.save(str(image_path)):
-                raise AssertionError("Qt не смог записать синтетическое PNG.")
-            stored = import_image(str(image_path), "signature", database=database)
-            if stored.parent != expected.parent / "images" or not stored.is_file():
-                raise AssertionError("Изображение сохранено не рядом с пользовательской БД.")
-            service.update_settings(signature_path=str(stored))
+            paths = {}
+            for kind, width, height, color in (
+                    ("signature", 16, 8, 0xFF000099), ("stamp", 12, 12, 0xFFFF0000)):
+                image_path = Path(temp) / f"{kind}.png"
+                image = QImage(width, height, QImage.Format.Format_RGB32)
+                image.fill(color)
+                if not image.save(str(image_path)):
+                    raise AssertionError("Qt не смог записать синтетическое PNG.")
+                stored = import_image(str(image_path), kind, database=database)
+                if stored.parent != expected.parent / "images" or not stored.is_file():
+                    raise AssertionError("Изображение сохранено не рядом с пользовательской БД.")
+                paths[f"{kind}_path"] = str(stored)
+            service.update_settings(**paths)
     else:
         tenant = tenants[0]
         with database.connection() as connection:
@@ -93,10 +114,30 @@ def _probe() -> str:
             raise AssertionError("После обновления не найден сохранённый расчёт.")
         if settings["performer_name"] != "ИП Синтетический":
             raise AssertionError("Настройки исполнителя не сохранились.")
-        signature = Path(settings["signature_path"] or "")
-        if not signature.is_file() or signature.parent != expected.parent / "images":
-            raise AssertionError("Сохранённая подпись не найдена после обновления.")
+        for key in ("signature_path", "stamp_path"):
+            image = Path(settings[key] or "")
+            if not image.is_file() or image.parent != expected.parent / "images":
+                raise AssertionError(f"После обновления не найдено изображение {key}.")
         calculation = calculations[0]
+
+    def export_from_dialog(dialog, button_label, paths):
+        dialog.show()
+        app.processEvents()
+        if not dialog.isVisible():
+            raise AssertionError("Диалог выгрузки не открылся.")
+        button = next(button for button in dialog.findChildren(QPushButton)
+                      if button.text() == button_label)
+        with patch.object(QFileDialog, "getSaveFileName",
+                          side_effect=[(str(path), "") for path in paths]) as picker, \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
+             patch.object(QMessageBox, "information"), \
+             patch.object(QMessageBox, "warning") as warning, \
+             patch.object(QMessageBox, "critical") as critical:
+            button.click()
+            if dialog.result() != QDialog.DialogCode.Accepted:
+                raise AssertionError(f"Выгрузка не завершена: {warning.call_args or critical.call_args}.")
+            if picker.call_count != len(paths):
+                raise AssertionError("Неверное количество диалогов сохранения.")
 
     window = MainWindow(database)
     try:
@@ -104,32 +145,32 @@ def _probe() -> str:
         app.processEvents()
         if not window.isVisible():
             raise AssertionError("Нативное главное окно не открылось.")
+
+        with tempfile.TemporaryDirectory(prefix="kontakt-pdfs-") as temp:
+            output = Path(temp)
+            act, invoice, target = output / "act.pdf", output / "invoice.pdf", output / "synthetic.zip"
+            individual = ExportDialog(service, database, calculation["id"], window)
+            for _, _, document_date in individual.options.values():
+                document_date.setDate(QDate(2026, 11, 2))
+            individual.signature_checks["act"].click()
+            export_from_dialog(individual, "Выбрать файлы и выгрузить", (act, invoice))
+            _verify_pdf_images(act.read_bytes(), signed=False)
+            _verify_pdf_images(invoice.read_bytes(), signed=True)
+
+            bulk = BulkExportDialog(service, 2026, 10, window)
+            bulk.signature_checks["invoice"].click()
+            export_from_dialog(bulk, "Выбрать ZIP и выгрузить", (target,))
+            with zipfile.ZipFile(target) as archive:
+                if archive.testzip() is not None or len(archive.namelist()) != 2:
+                    raise AssertionError("Повреждён ZIP или неверное число документов.")
+                kinds = {Path(entry).name.split("_", 1)[0]: entry for entry in archive.namelist()}
+                if set(kinds) != {"Акт", "Счет"}:
+                    raise AssertionError("В ZIP нет акта и счёта.")
+                _verify_pdf_images(archive.read(kinds["Акт"]), signed=True)
+                _verify_pdf_images(archive.read(kinds["Счет"]), signed=False)
     finally:
         window.close()
         app.processEvents()
-
-    with tempfile.TemporaryDirectory(prefix="kontakt-pdfs-") as temp:
-        output = Path(temp)
-        for kind in ("act", "invoice"):
-            path = output / f"{kind}.pdf"
-            result = export_document(
-                service, calculation["id"], kind, path,
-                document_date="2026-11-02", overwrite=False,
-            )
-            if result.path != path or not path.read_bytes().startswith(b"%PDF-"):
-                raise AssertionError(f"Не создан корректный PDF: {kind}.")
-            if path.stat().st_size < 1000:
-                raise AssertionError(f"Слишком короткий PDF: {kind}.")
-        bulk = export_bulk_zip(service, 2026, 10, output / "synthetic.zip")
-        if (not bulk.statuses_confirmed or len(bulk.successful) != 2
-                or bulk.failed or bulk.path is None):
-            raise AssertionError("Не удалось сформировать полный ZIP с двумя PDF.")
-        with zipfile.ZipFile(bulk.path) as archive:
-            if archive.testzip() is not None or len(archive.namelist()) != 2:
-                raise AssertionError("Повреждён ZIP или неверное число документов.")
-            if not all(archive.read(name).startswith(b"%PDF-")
-                       for name in archive.namelist()):
-                raise AssertionError("В ZIP содержится не PDF.")
 
     # A fresh Database object must see the same durable records.
     reopened = db.Database()

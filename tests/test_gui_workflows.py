@@ -263,8 +263,8 @@ class NativeWorkflowTests(unittest.TestCase):
                                    side_effect=[(str(act), ""), (str(invoice), "")]), \
                  mock.patch.object(QMessageBox, "information"):
                 individual._export()
-            self.assertFalse(PdfReader(act).pages[0].images)
-            self.assertEqual(len(PdfReader(invoice).pages[0].images), 1)
+            self.assertFalse(any(page.images for page in PdfReader(act).pages))
+            self.assertEqual(sum(len(page.images) for page in PdfReader(invoice).pages), 1)
         finally:
             individual.close()
 
@@ -276,11 +276,150 @@ class NativeWorkflowTests(unittest.TestCase):
                 bulk._export()
             with zipfile.ZipFile(target) as archive:
                 images = {Path(name).name.split("_")[0]:
-                          len(PdfReader(io.BytesIO(archive.read(name))).pages[0].images)
+                          sum(len(page.images) for page in PdfReader(io.BytesIO(archive.read(name))).pages)
                           for name in archive.namelist()}
             self.assertEqual(images, {"Акт": 1, "Счет": 0})
         finally:
             bulk.close()
+
+    def test_export_dialogs_require_retry_when_signature_setting_changes(self):
+        from PIL import Image
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from app.core.service import CalculationService
+        from app.data import database as db
+        from app.ui.forms import BulkExportDialog, ExportDialog
+
+        root = Path(self.dir.name)
+        original, replacement = root / "sign.png", root / "replacement.png"
+        Image.new("RGB", (20, 10), "navy").save(original)
+        Image.new("RGB", (20, 10), "red").save(replacement)
+        self.service.update_settings(performer_name="ИП Тестовый")
+        self.service.set_tariff(2026, 10, "5")
+        calc = self.service.create_calculation(
+            self._tenant()["id"], 2026, 10, start_reading="50", end_reading="60")
+        other = CalculationService(db.Database(self.database.path))
+        factories = (lambda: ExportDialog(self.service, self.database, calc["id"]),
+                     lambda: BulkExportDialog(self.service, 2026, 10))
+        for make_dialog in factories:
+            for before, after in ((None, original), (original, None),
+                                  (original, replacement), (original, original)):
+                self.service.update_settings(signature_path=str(before) if before else None)
+                dialog = make_dialog()
+                try:
+                    if before:
+                        dialog.signature_checks["act"].click()
+                    with self.subTest(dialog=type(dialog).__name__, before=before, after=after):
+                        other.update_settings(signature_path=str(after) if after else None)
+                        with mock.patch.object(QMessageBox, "warning") as warning, \
+                             mock.patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as picker:
+                            dialog._export()
+                        if before == after:
+                            warning.assert_not_called()
+                            picker.assert_called_once()
+                        else:
+                            warning.assert_called_once()
+                            self.assertIn("Подпись исполнителя изменена", warning.call_args.args[1])
+                            picker.assert_not_called()
+                        self.assertEqual(dialog.signature_checks["invoice"].isEnabled(), bool(after))
+                        self.assertEqual(dialog.signature_checks["invoice"].isChecked(), bool(after))
+                        self.assertEqual(dialog.signature_checks["act"].isChecked(), not before and bool(after))
+                finally:
+                    dialog.close()
+        with self.database.connection() as conn:
+            self.assertEqual(db.list_documents(conn, calculation_id=calc["id"]), [])
+
+    def test_pdf_dialog_rechecks_signature_after_file_picker(self):
+        from PIL import Image
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from app.data import database as db
+        from app.ui.forms import ExportDialog
+
+        root = Path(self.dir.name)
+        sign = root / "sign.png"
+        Image.new("RGB", (20, 10), "navy").save(sign)
+        self.service.update_settings(performer_name="ИП Тестовый", signature_path=str(sign))
+        self.service.set_tariff(2026, 10, "5")
+        calc = self.service.create_calculation(
+            self._tenant()["id"], 2026, 10, start_reading="50", end_reading="60")
+        dialog = ExportDialog(self.service, self.database, calc["id"])
+        paths = iter((root / "act.pdf", root / "invoice.pdf"))
+
+        def select_path(*args):
+            self.service.update_settings(signature_path=None)
+            return str(next(paths)), ""
+
+        try:
+            with mock.patch.object(QFileDialog, "getSaveFileName",
+                                   side_effect=[(str(root / "act.pdf"), ""), ("", "")]):
+                dialog._export()
+            self.assertFalse(list(root.glob("*.pdf")))
+            with self.database.connection() as conn:
+                self.assertEqual(db.list_documents(conn, calculation_id=calc["id"]), [])
+
+            with mock.patch.object(QFileDialog, "getSaveFileName", side_effect=select_path) as picker, \
+                 mock.patch.object(QMessageBox, "warning") as warning:
+                dialog._export()
+            self.assertEqual(picker.call_count, 2)
+            warning.assert_called_once()
+            self.assertFalse(dialog.signature_checks["act"].isEnabled())
+            self.assertFalse(list(root.glob("*.pdf")))
+            with self.database.connection() as conn:
+                self.assertEqual(db.list_documents(conn, calculation_id=calc["id"]), [])
+        finally:
+            dialog.close()
+
+    def test_export_dialogs_offer_explicit_unsigned_export_for_unavailable_signature(self):
+        import io
+        import zipfile
+        from PIL import Image
+        from pypdf import PdfReader
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from app.data import database as db
+        from app.ui.forms import BulkExportDialog, ExportDialog
+
+        root = Path(self.dir.name)
+        stamp = root / "stamp.png"
+        Image.new("RGB", (20, 20), "red").save(stamp)
+        self.service.set_tariff(2026, 10, "5")
+        calc = self.service.create_calculation(
+            self._tenant()["id"], 2026, 10, start_reading="50", end_reading="60")
+        corrupt = root / "corrupt.png"
+        corrupt.write_bytes(b"not an image")
+        for sign in (root / "missing.png", corrupt):
+            settings = self.service.update_settings(
+                performer_name="ИП Тестовый", signature_path=str(sign), stamp_path=str(stamp))
+            act, invoice, target = (root / f"{sign.stem}-{name}" for name in
+                                    ("act.pdf", "invoice.pdf", "result.zip"))
+            dialogs = ((ExportDialog(self.service, self.database, calc["id"]), (act, invoice)),
+                       (BulkExportDialog(self.service, 2026, 10), (target,)))
+            for dialog, paths in dialogs:
+                with self.subTest(dialog=type(dialog).__name__, filename=sign.name):
+                    try:
+                        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as question, \
+                             mock.patch.object(QFileDialog, "getSaveFileName") as picker:
+                            dialog._export()
+                        question.assert_called_once()
+                        self.assertIn("Продолжить без подписи?", question.call_args.args[2])
+                        picker.assert_not_called()
+                        self.assertTrue(dialog.signature_checks["act"].isChecked())
+                        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                             mock.patch.object(QFileDialog, "getSaveFileName",
+                                               side_effect=[(str(path), "") for path in paths]), \
+                             mock.patch.object(QMessageBox, "information"):
+                            dialog._export()
+                        self.assertFalse(dialog.signature_checks["act"].isChecked())
+                    finally:
+                        dialog.close()
+            with zipfile.ZipFile(target) as archive:
+                pdfs = [archive.read(name) for name in archive.namelist()]
+            pdfs.extend(path.read_bytes() for path in (act, invoice))
+            self.assertEqual(len(pdfs), 4)
+            for pdf in pdfs:
+                pixels = [image.image.getpixel((0, 0)) for page in PdfReader(io.BytesIO(pdf)).pages
+                          for image in page.images]
+                self.assertEqual(pixels, [(255, 0, 0)])
+            with self.database.connection() as conn:
+                self.assertEqual(db.get_settings(conn), settings)
 
     def test_font_preferences_do_not_invalidate_documents(self):
         from app.ui.forms import SettingsPage
