@@ -1474,6 +1474,15 @@ class SettingsPage(QWidget):
             parent._reflow_layouts()
 
 
+def _signature_checkbox(document_check: QCheckBox, has_signature: bool) -> QCheckBox:
+    check = QCheckBox("Добавить подпись")
+    check.setChecked(has_signature)
+    check.setEnabled(has_signature and document_check.isChecked())
+    if has_signature:
+        document_check.toggled.connect(check.setEnabled)
+    return check
+
+
 class BulkExportDialog(QDialog):
     """Choose document kinds and destination for all active tenants of a month."""
 
@@ -1481,18 +1490,27 @@ class BulkExportDialog(QDialog):
         super().__init__(parent)
         self.service, self.year, self.month = service, year, month
         self.setWindowTitle("Массовая выгрузка · ZIP")
-        self.resize(540, 230)
+        self.resize(540, 365)
+        with service.database.connection() as conn:
+            has_signature = bool(db.get_settings(conn)["signature_path"])
         layout = QVBoxLayout(self)
         hint = QLabel(f"Расчётный месяц: {month:02d}.{year}. "
                       "Будут выбраны последние готовые расчёты активных арендаторов.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        self.act_check = QCheckBox("Акты")
-        self.invoice_check = QCheckBox("Счета")
-        self.act_check.setChecked(True)
-        self.invoice_check.setChecked(True)
-        layout.addWidget(self.act_check)
-        layout.addWidget(self.invoice_check)
+        self.act_check = QCheckBox("Выгрузить")
+        self.invoice_check = QCheckBox("Выгрузить")
+        self.signature_checks = {}
+        for kind, title, check in (
+                ("act", "Акты", self.act_check), ("invoice", "Счета", self.invoice_check)):
+            group = QGroupBox(title)
+            options = QHBoxLayout(group)
+            check.setChecked(True)
+            signature_check = _signature_checkbox(check, has_signature)
+            self.signature_checks[kind] = signature_check
+            options.addWidget(check)
+            options.addWidget(signature_check)
+            layout.addWidget(group)
         export_button = QPushButton("Выбрать ZIP и выгрузить")
         icon_button(export_button, "download")
         export_button.clicked.connect(self._export)
@@ -1523,9 +1541,11 @@ class BulkExportDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
+        include_signature = {kind: self.signature_checks[kind].isChecked() for kind in kinds}
         try:
             result = export_bulk_zip(self.service, self.year, self.month, target,
-                                     kinds=kinds, overwrite=overwrite)
+                                     kinds=kinds, overwrite=overwrite,
+                                     include_signature=include_signature)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             show_error(self, exc, "ZIP не сохранён")
             return
@@ -1613,6 +1633,7 @@ class ExportDialog(QDialog):
         with database.connection() as conn:
             self.tenant = db.get_tenant(conn, calc["tenant_id"])
             current = {d["type"]: d for d in db.list_documents(conn, calculation_id=calculation_id)}
+            has_signature = bool(db.get_settings(conn)["signature_path"])
         self.current, self.calc = current, calc
         self.setWindowTitle("Выгрузить акт и счёт в PDF")
         self.resize(530, 360)
@@ -1628,12 +1649,18 @@ class ExportDialog(QDialog):
         choices_layout.setSpacing(11)
         outer.addWidget(scroll, 1)
         self.options = {}
+        self.signature_checks = {}
         for kind, title in (("act", "Акт"), ("invoice", "Счёт")):
             group = QGroupBox(title)
             form = QFormLayout(group)
             checkbox = QCheckBox("Выгрузить")
             checkbox.setChecked(True)
-            form.addRow("", checkbox)
+            signature_check = _signature_checkbox(checkbox, has_signature)
+            self.signature_checks[kind] = signature_check
+            checkboxes = QHBoxLayout()
+            checkboxes.addWidget(checkbox)
+            checkboxes.addWidget(signature_check)
+            form.addRow(checkboxes)
             number = QSpinBox()
             number.setRange(1, 2_147_483_647)
             current_document = current.get(kind)
@@ -1749,6 +1776,7 @@ class ExportDialog(QDialog):
                     self.service, self.calculation_id, kind, path,
                     overwrite=overwrite[kind], number=number, document_date=day,
                     confirm_zero=confirm_zero, confirm_duplicate=duplicated.get(kind, False),
+                    include_signature=self.signature_checks[kind].isChecked(),
                     # Repeat the same check immediately before publication,
                     # since a file or parent directory can change between dialogs.
                     _pre_publish=lambda: _assert_unique_destinations(paths))

@@ -18,6 +18,7 @@ from typing import Mapping
 
 from app.core.service import CalculationService
 
+from .common import snapshot_for_rendering
 from .export import (
     _INVALID_WINDOWS, _LINK_UNSUPPORTED, _RENDERERS, _identity,
     _is_reserved_windows_name, _sha256_file, _unlink_if_owned, ExportError, safe_filename,
@@ -204,12 +205,14 @@ def _stage_zip(target: Path, documents: list[tuple[str, bytes]]) -> tuple[Path, 
 
 def export_bulk_zip(service: CalculationService, year: int, month: int,
                     path: str | Path, *, kinds: tuple[str, ...] = ("act", "invoice"),
-                    overwrite: bool = False) -> BulkExportResult:
+                    overwrite: bool = False,
+                    include_signature: Mapping[str, bool] | None = None) -> BulkExportResult:
     """Create selected PDFs for active tenants and safely publish a single ZIP.
 
     A PDF is counted successful only if the ZIP was published. Preparing a
     document can reserve its number/date, but never marks it generated.
     On a failed SQLite confirmation the published ZIP is NOT rolled back.
+    Document kinds omitted from include_signature use the configured signature.
     """
     if not kinds or len(kinds) != len(set(kinds)) or any(k not in _RENDERERS for k in kinds):
         raise ValueError("Выберите акт, счёт или оба вида документов без повторов.")
@@ -218,6 +221,7 @@ def export_bulk_zip(service: CalculationService, year: int, month: int,
     if overwrite and not target.exists():
         raise FileNotFoundError("Исходный ZIP для замены больше не существует.")
     old_fingerprint = _file_fingerprint(target) if overwrite else None
+    signature_choices = include_signature or {}
     candidates = service.bulk_candidates(year, month)
     result = BulkExportResult(skipped=list(candidates["skipped"]))
     prepared: list[tuple[str, bytes]] = []
@@ -237,7 +241,8 @@ def export_bulk_zip(service: CalculationService, year: int, month: int,
                 if (snapshot["document"] is None
                         or snapshot["document"]["id"] != document["id"]):
                     raise ExportError("Метаданные документа изменились во время подготовки.")
-                pdf = _RENDERERS[kind](snapshot)
+                pdf = _RENDERERS[kind](snapshot_for_rendering(
+                    snapshot, include_signature=signature_choices.get(kind, True)))
                 if not isinstance(pdf, bytes) or not pdf.startswith(b"%PDF-"):
                     raise ExportError("Генератор не вернул корректный PDF.")
                 # Detect edits made while PDF was being rendered, even though

@@ -71,6 +71,14 @@ def paragraph(value: Any, paragraph_style: ParagraphStyle) -> Paragraph:
     return Paragraph(ptext(value), paragraph_style)
 
 
+def snapshot_for_rendering(snapshot: Mapping[str, Any], *,
+                           include_signature: bool) -> Mapping[str, Any]:
+    """Apply the export's signature choice without changing the source snapshot."""
+    if include_signature:
+        return snapshot
+    return {**snapshot, "performer": {**snapshot["performer"], "signature_path": None}}
+
+
 def required_snapshot(snapshot: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
     try:
         calc = snapshot["calculation"]

@@ -475,6 +475,68 @@ class RealServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(self.service.document_status(self.calc["id"], "invoice"), "current")
         self.assertIn("11,0704", text_of(self.path("b").read_bytes()))
 
+    def test_export_signature_choice_preserves_stamp_line_and_settings(self):
+        from PIL import Image
+        from app.data import database as db
+
+        sign = Path(self.tmp.name) / "sign.png"
+        stamp = Path(self.tmp.name) / "stamp.png"
+        Image.new("RGB", (240, 60), "navy").save(sign)
+        Image.new("RGB", (90, 90), "blue").save(stamp)
+        settings = self.service.update_settings(signature_path=str(sign), stamp_path=str(stamp))
+
+        for kind in ("act", "invoice"):
+            with self.subTest(kind=kind):
+                signed = self.path(f"{kind}-signed")
+                unsigned = self.path(f"{kind}-unsigned")
+                export_document(self.service, self.calc["id"], kind, signed, include_signature=True)
+                export_document(self.service, self.calc["id"], kind, unsigned, include_signature=False)
+                signed_page = PdfReader(signed).pages[0]
+                unsigned_page = PdfReader(unsigned).pages[0]
+                self.assertCountEqual([image.image.size for image in signed_page.images],
+                                      [(240, 60), (90, 90)])
+                self.assertEqual([image.image.size for image in unsigned_page.images], [(90, 90)])
+                # Both signer lines are drawn at local y=14 in the signature block.
+                for page in (signed_page, unsigned_page):
+                    lines = [args for args, op in page.get_contents().operations
+                             if op == b"l" and args[1] == 14]
+                    self.assertEqual(len(lines), 2)
+                self.assertEqual(self.service.document_status(self.calc["id"], kind), "current")
+
+        with self.db.connection() as conn:
+            self.assertEqual(db.get_settings(conn), settings)
+
+    def test_export_documents_applies_independent_choices_and_defaults_to_signature(self):
+        from PIL import Image
+
+        sign = Path(self.tmp.name) / "sign.png"
+        Image.new("RGB", (240, 60), "navy").save(sign)
+        self.service.update_settings(signature_path=str(sign))
+        kinds = ("act", "invoice")
+        for omitted in (None, *kinds):
+            with self.subTest(omitted=omitted):
+                paths = {kind: self.path(f"{kind}-{omitted}") for kind in kinds}
+                options = {} if omitted is None else {"include_signature": {omitted: False}}
+                result = export_documents(self.service, self.calc["id"], paths, **options)
+                self.assertEqual(result.failed, {})
+                for kind, path in paths.items():
+                    self.assertEqual(len(PdfReader(path).pages[0].images), int(kind != omitted))
+
+    def test_missing_or_corrupt_signature_is_validated_only_when_included(self):
+        sign = Path(self.tmp.name) / "sign.png"
+        for damaged in (False, True):
+            if damaged:
+                sign.write_bytes(b"not an image")
+            self.service.update_settings(signature_path=str(sign))
+            for kind in ("act", "invoice"):
+                with self.subTest(damaged=damaged, kind=kind):
+                    path = self.path(f"{kind}-{damaged}")
+                    with self.assertRaisesRegex(DocumentRenderError, "signature_path"):
+                        export_document(self.service, self.calc["id"], kind, path)
+                    self.assertFalse(path.exists())
+                    export_document(self.service, self.calc["id"], kind, path, include_signature=False)
+                    self.assertFalse(PdfReader(path).pages[0].images)
+
     def test_regeneration_uses_current_values_and_keeps_date(self):
         first = export_document(self.service, self.calc["id"], "act", self.path("a"),
                                 document_date="2027-01-03", number=19)

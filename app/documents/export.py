@@ -20,6 +20,7 @@ from typing import Callable, Mapping
 from app.core.service import CalculationService
 
 from .act import render_act
+from .common import snapshot_for_rendering
 from .invoice import render_invoice
 
 _RENDERERS = {"act": render_act, "invoice": render_invoice}
@@ -397,12 +398,13 @@ def export_document(service: CalculationService, calculation_id: int, kind: str,
                     path: str | Path, *, overwrite: bool = False,
                     document_date: date | str | None = None, number: int | None = None,
                     confirm_duplicate: bool = False, confirm_zero: bool = False,
-                    cancelled: bool = False,
+                    cancelled: bool = False, include_signature: bool = True,
                     _pre_publish: Callable[[], None] | None = None) -> ExportedDocument:
     """Export one document, preserving the previous PDF if a later step fails.
 
     All cleanup problems are available in the structured result/error. A
     successful SQLite update is never undone because a backup cannot be deleted.
+    Set include_signature=False to omit the configured signature image.
     """
     if cancelled:
         raise ExportCancelled("Экспорт отменён до создания документа.")
@@ -416,7 +418,8 @@ def export_document(service: CalculationService, calculation_id: int, kind: str,
     snapshot = service.prepare_document(calculation_id, kind, confirm_zero=confirm_zero)
     if snapshot["document"]["id"] != document["id"]:
         raise ExportError("Метаданные документа изменились до генерации.")
-    pdf_bytes = _RENDERERS[kind](snapshot)
+    pdf_bytes = _RENDERERS[kind](
+        snapshot_for_rendering(snapshot, include_signature=include_signature))
     if not pdf_bytes.startswith(b"%PDF-"):
         raise ExportError("Генератор не вернул корректный заголовок PDF.")
     latest = service.prepare_document(calculation_id, kind, confirm_zero=confirm_zero)
@@ -551,12 +554,15 @@ def export_document(service: CalculationService, calculation_id: int, kind: str,
 def export_documents(service: CalculationService, calculation_id: int,
                      paths: Mapping[str, str | Path], *, overwrite: bool = False,
                      confirm_zero: bool = False, confirm_duplicate: bool = False,
-                     cancelled: bool = False) -> ExportBatchResult:
+                     cancelled: bool = False,
+                     include_signature: Mapping[str, bool] | None = None) -> ExportBatchResult:
     """Preflight path aliases before publishing either document.
 
     Individual export failures remain isolated; we also re-check the pair
     immediately before each publication to limit filesystem TOCTOU windows.
+    Document kinds omitted from include_signature use the configured signature.
     """
+    signature_choices = include_signature or {}
     result = ExportBatchResult()
     normalized = {kind: Path(path).expanduser().absolute() for kind, path in paths.items()}
     _assert_unique_destinations(normalized)
@@ -565,7 +571,7 @@ def export_documents(service: CalculationService, calculation_id: int,
             result.successful[kind] = export_document(
                 service, calculation_id, kind, path, overwrite=overwrite,
                 confirm_zero=confirm_zero, confirm_duplicate=confirm_duplicate,
-                cancelled=cancelled,
+                cancelled=cancelled, include_signature=signature_choices.get(kind, True),
                 _pre_publish=lambda: _assert_unique_destinations(normalized))
         except Exception as exc:
             result.failed[kind] = exc
