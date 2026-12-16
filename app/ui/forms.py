@@ -5,6 +5,7 @@ import calendar
 import os
 import sqlite3
 from pathlib import Path
+from typing import Iterable
 
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
@@ -22,6 +23,7 @@ from app.version import APP_VERSION
 from app.data import database as db
 from app.data import queries
 from app.documents import ExportError, export_bulk_zip, export_document, safe_filename
+from app.documents.common import DocumentRenderError, check_images
 from app.documents.export import _assert_unique_destinations
 from .common import (CANCELLED, appearance_settings, apply_appearance, guard_database_errors,
                      import_image, remove_managed_image, parse_number, run_confirmed, show_error, show_number,
@@ -1474,6 +1476,57 @@ class SettingsPage(QWidget):
             parent._reflow_layouts()
 
 
+class _ExportSignatures:
+    def __init__(self, database: db.Database, path: str | None) -> None:
+        self.database = database
+        self.path = path
+        self.documents: dict[str, QCheckBox] = {}
+        self.checks: dict[str, QCheckBox] = {}
+
+    def add_checkbox(self, kind: str, document: QCheckBox) -> QCheckBox:
+        check = QCheckBox("Добавить подпись")
+        check.setChecked(bool(self.path))
+        check.setEnabled(bool(self.path) and document.isChecked())
+        document.toggled.connect(lambda selected: check.setEnabled(bool(self.path) and selected))
+        self.documents[kind] = document
+        self.checks[kind] = check
+        return check
+
+    def refresh(self, parent: QDialog) -> bool:
+        with self.database.connection() as conn:
+            path = db.get_settings(conn)["signature_path"]
+        if path == self.path:
+            return True
+        availability_changed = bool(path) != bool(self.path)
+        self.path = path
+        for kind, check in self.checks.items():
+            if availability_changed:
+                check.setChecked(bool(path))
+            check.setEnabled(bool(path) and self.documents[kind].isChecked())
+        QMessageBox.warning(parent, "Подпись исполнителя изменена",
+                            "Настройка подписи изменилась. Проверьте выбор подписи "
+                            "и нажмите кнопку выгрузки ещё раз.")
+        return False
+
+    def confirm_available(self, parent: QDialog, kinds: Iterable[str]) -> bool:
+        selected = [self.checks[kind] for kind in kinds if self.checks[kind].isChecked()]
+        if not selected:
+            return True
+        try:
+            check_images({"signature_path": self.path})
+        except DocumentRenderError:
+            if QMessageBox.question(
+                    parent, "Подпись исполнителя недоступна",
+                    "Файл подписи недоступен или повреждён. Продолжить без подписи? "
+                    "Заменить изображение можно в разделе «Настройки».",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return False
+            for check in selected:
+                check.setChecked(False)
+        return True
+
+
 class BulkExportDialog(QDialog):
     """Choose document kinds and destination for all active tenants of a month."""
 
@@ -1481,18 +1534,27 @@ class BulkExportDialog(QDialog):
         super().__init__(parent)
         self.service, self.year, self.month = service, year, month
         self.setWindowTitle("Массовая выгрузка · ZIP")
-        self.resize(540, 230)
+        self.resize(540, 365)
+        with service.database.connection() as conn:
+            signature_path = db.get_settings(conn)["signature_path"]
         layout = QVBoxLayout(self)
         hint = QLabel(f"Расчётный месяц: {month:02d}.{year}. "
                       "Будут выбраны последние готовые расчёты активных арендаторов.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        self.act_check = QCheckBox("Акты")
-        self.invoice_check = QCheckBox("Счета")
-        self.act_check.setChecked(True)
-        self.invoice_check.setChecked(True)
-        layout.addWidget(self.act_check)
-        layout.addWidget(self.invoice_check)
+        self.act_check = QCheckBox("Выгрузить")
+        self.invoice_check = QCheckBox("Выгрузить")
+        self._signatures = _ExportSignatures(service.database, signature_path)
+        self.signature_checks = self._signatures.checks
+        for kind, title, check in (
+                ("act", "Акты", self.act_check), ("invoice", "Счета", self.invoice_check)):
+            group = QGroupBox(title)
+            options = QHBoxLayout(group)
+            check.setChecked(True)
+            signature_check = self._signatures.add_checkbox(kind, check)
+            options.addWidget(check)
+            options.addWidget(signature_check)
+            layout.addWidget(group)
         export_button = QPushButton("Выбрать ZIP и выгрузить")
         icon_button(export_button, "download")
         export_button.clicked.connect(self._export)
@@ -1507,6 +1569,8 @@ class BulkExportDialog(QDialog):
             ("act", self.act_check), ("invoice", self.invoice_check)) if check.isChecked())
         if not kinds:
             QMessageBox.warning(self, "Нет документов", "Выберите акт, счёт или оба вида документов.")
+            return
+        if not self._signatures.refresh(self) or not self._signatures.confirm_available(self, kinds):
             return
         name = f"Документы_{self.month:02d}-{self.year:04d}.zip"
         output, _ = QFileDialog.getSaveFileName(
@@ -1523,9 +1587,13 @@ class BulkExportDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
+        if not self._signatures.refresh(self):
+            return
+        include_signature = {kind: self.signature_checks[kind].isChecked() for kind in kinds}
         try:
             result = export_bulk_zip(self.service, self.year, self.month, target,
-                                     kinds=kinds, overwrite=overwrite)
+                                     kinds=kinds, overwrite=overwrite,
+                                     include_signature=include_signature)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             show_error(self, exc, "ZIP не сохранён")
             return
@@ -1613,6 +1681,7 @@ class ExportDialog(QDialog):
         with database.connection() as conn:
             self.tenant = db.get_tenant(conn, calc["tenant_id"])
             current = {d["type"]: d for d in db.list_documents(conn, calculation_id=calculation_id)}
+            signature_path = db.get_settings(conn)["signature_path"]
         self.current, self.calc = current, calc
         self.setWindowTitle("Выгрузить акт и счёт в PDF")
         self.resize(530, 360)
@@ -1628,12 +1697,18 @@ class ExportDialog(QDialog):
         choices_layout.setSpacing(11)
         outer.addWidget(scroll, 1)
         self.options = {}
+        self._signatures = _ExportSignatures(database, signature_path)
+        self.signature_checks = self._signatures.checks
         for kind, title in (("act", "Акт"), ("invoice", "Счёт")):
             group = QGroupBox(title)
             form = QFormLayout(group)
             checkbox = QCheckBox("Выгрузить")
             checkbox.setChecked(True)
-            form.addRow("", checkbox)
+            signature_check = self._signatures.add_checkbox(kind, checkbox)
+            checkboxes = QHBoxLayout()
+            checkboxes.addWidget(checkbox)
+            checkboxes.addWidget(signature_check)
+            form.addRow(checkboxes)
             number = QSpinBox()
             number.setRange(1, 2_147_483_647)
             current_document = current.get(kind)
@@ -1687,6 +1762,8 @@ class ExportDialog(QDialog):
         if not checked.ready:
             QMessageBox.warning(self, "Расчёт не готов", "\n".join(checked.errors))
             return
+        if not self._signatures.refresh(self) or not self._signatures.confirm_available(self, chosen):
+            return
         confirm_zero = False
         if checked.zero_consumption:
             if QMessageBox.question(
@@ -1731,6 +1808,9 @@ class ExportDialog(QDialog):
             paths[kind] = path
             overwrite[kind] = exists
 
+        if not self._signatures.refresh(self):
+            return
+
         # Compare physical destinations as in app.documents.export: covers
         # path/../ aliases, symlinked parent directories and existing hardlinks.
         # The whole pair must pass before the FIRST PDF or DB metadata change.
@@ -1749,6 +1829,7 @@ class ExportDialog(QDialog):
                     self.service, self.calculation_id, kind, path,
                     overwrite=overwrite[kind], number=number, document_date=day,
                     confirm_zero=confirm_zero, confirm_duplicate=duplicated.get(kind, False),
+                    include_signature=self.signature_checks[kind].isChecked(),
                     # Repeat the same check immediately before publication,
                     # since a file or parent directory can change between dialogs.
                     _pre_publish=lambda: _assert_unique_destinations(paths))

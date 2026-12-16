@@ -16,6 +16,8 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Flowable, Paragraph
 from reportlab.lib.utils import ImageReader
 
+from app.core.numbering import DOCUMENT_TYPES
+
 # Shared visual design tokens for the act and invoice (same type family and A4 grid).
 PDF_FONT = "Invoice"  # Bundled PT Sans; keep legacy font aliases registered.
 PAGE_LEFT = PAGE_RIGHT = 56
@@ -69,6 +71,33 @@ def ptext(value: Any) -> str:
 
 def paragraph(value: Any, paragraph_style: ParagraphStyle) -> Paragraph:
     return Paragraph(ptext(value), paragraph_style)
+
+
+def validate_signature_choice(include_signature: bool) -> None:
+    if not isinstance(include_signature, bool):
+        raise TypeError("Параметр include_signature должен быть булевым.")
+
+
+def validate_signature_choices(
+        include_signature: Mapping[str, bool] | None) -> dict[str, bool]:
+    if include_signature is None:
+        return {}
+    if not isinstance(include_signature, Mapping):
+        raise TypeError("Параметр include_signature должен быть словарём по видам документов.")
+    choices = dict(include_signature)
+    for kind, choice in choices.items():
+        if kind not in DOCUMENT_TYPES:
+            raise ValueError(f"Неизвестный вид документа в include_signature: {kind!r}.")
+        validate_signature_choice(choice)
+    return choices
+
+
+def snapshot_for_rendering(snapshot: Mapping[str, Any], *,
+                           include_signature: bool) -> Mapping[str, Any]:
+    """Apply the export's signature choice without changing the source snapshot."""
+    if include_signature:
+        return snapshot
+    return {**snapshot, "performer": {**snapshot["performer"], "signature_path": None}}
 
 
 def required_snapshot(snapshot: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:

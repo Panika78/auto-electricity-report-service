@@ -86,6 +86,79 @@ class BulkZipTests(unittest.TestCase):
         self.assertNotIn("Синтетический архив", text)
         self.assertEqual(set(self.docs(older)), {"invoice"})
 
+    def test_signature_choices_apply_to_each_kind_for_all_tenants(self):
+        from PIL import Image
+
+        sign = self.root / "sign.png"
+        stamp = self.root / "stamp.png"
+        Image.new("RGB", (240, 60), "navy").save(sign)
+        Image.new("RGB", (90, 90), "blue").save(stamp)
+        settings = self.service.update_settings(signature_path=str(sign), stamp_path=str(stamp))
+        long_calculation = self.calc(self.tenant("Синтетическое юридическое лицо " * 130))
+        self.calc(self.tenant("Синтетический Б"))
+        target = self.root / "documents.zip"
+
+        choices = ({}, {"act": False}, {"invoice": False}, {"act": False, "invoice": False})
+        for index, selection in enumerate(choices):
+            with self.subTest(selection=selection):
+                options = {"include_signature": selection} if selection else {}
+                result = export_bulk_zip(self.service, 2026, 10, target, overwrite=index > 0, **options)
+                self.assertTrue(result.statuses_confirmed)
+                self.assertFalse(result.failed)
+                self.assertEqual(len(result.successful), 4)
+                entries = self.entries(result)
+                for doc in result.successful:
+                    pages = PdfReader(io.BytesIO(entries[doc.entry_name])).pages
+                    if doc.calculation_id == long_calculation:
+                        self.assertGreater(len(pages), 1)
+                        self.assertFalse(pages[0].images)
+                    expected = [(0, 0, 255)]
+                    if selection.get(doc.kind, True):
+                        expected.append((0, 0, 128))
+                    pixels = [image.image.getpixel((0, 0)) for page in pages for image in page.images]
+                    self.assertCountEqual(pixels, expected)
+
+        with self.database.connection() as conn:
+            self.assertEqual(db.get_settings(conn), settings)
+
+    def test_invalid_signature_choices_do_not_reserve_or_create_zip(self):
+        cid = self.calc(self.tenant())
+        target = self.root / "untouched.zip"
+        for choice, error in (({"acts": False}, ValueError), ({"act": "false"}, TypeError),
+                              ({"invoice": 0}, TypeError), (False, TypeError), ([], TypeError)):
+            with self.subTest(choice=choice):
+                with self.assertRaisesRegex(error, "include_signature"):
+                    export_bulk_zip(self.service, 2026, 10, target, include_signature=choice)
+        self.assertEqual(self.docs(cid), {})
+        self.assertFalse(target.exists())
+
+    def test_corrupt_signature_fails_only_for_selected_kind(self):
+        sign = self.root / "sign.png"
+        sign.write_bytes(b"not an image")
+        self.service.update_settings(signature_path=str(sign))
+        cid = self.calc(self.tenant())
+        result = export_bulk_zip(self.service, 2026, 10, self.root / "partial.zip",
+                                 include_signature={"act": False})
+        self.assertTrue(result.statuses_confirmed)
+        self.assertEqual([doc.kind for doc in result.successful], ["act"])
+        self.assertEqual([failure.kind for failure in result.failed], ["invoice"])
+        self.assertIn("signature_path", str(result.failed[0].error))
+        self.entries(result)
+        self.assertEqual(self.service.document_status(cid, "act"), "current")
+        self.assertEqual(self.service.document_status(cid, "invoice"), "not_created")
+
+        from PIL import Image
+        Image.new("RGB", (240, 60), "navy").save(sign)
+        retry = export_bulk_zip(self.service, 2026, 10, result.path, overwrite=True,
+                                include_signature={"act": False})
+        self.assertTrue(retry.statuses_confirmed)
+        self.assertFalse(retry.failed)
+        contents = self.entries(retry)
+        for doc in retry.successful:
+            pages = PdfReader(io.BytesIO(contents[doc.entry_name])).pages
+            self.assertEqual(sum(len(page.images) for page in pages), int(doc.kind == "invoice"))
+        self.assertEqual(self.service.document_status(cid, "invoice"), "current")
+
     def test_missing_tariff_skips_without_creating_zip(self):
         tenant = self.tenant()
         self.service.create_calculation(tenant, 2026, 9, start_reading="10", end_reading="20")

@@ -360,6 +360,19 @@ class ExportTests(unittest.TestCase):
             export_document(self.service, 5, "act", self.target)
         self.assertEqual(self.target.read_bytes(), previous)
 
+    def test_invalid_signature_choices_are_rejected_before_publication_or_reservation(self):
+        for choice in ("False", "false", "0", 0, None):
+            with self.subTest(single=choice):
+                with self.assertRaisesRegex(TypeError, "include_signature"):
+                    export_document(self.service, 5, "act", self.target, include_signature=choice)
+        for choice, error in (({"acts": False}, ValueError), ({"act": "false"}, TypeError),
+                              ({"invoice": 0}, TypeError), (False, TypeError), ([], TypeError)):
+            with self.subTest(batch=choice):
+                with self.assertRaisesRegex(error, "include_signature"):
+                    export_documents(self.service, 5, {"act": self.target}, include_signature=choice)
+        self.assertFalse(self.service.reserved)
+        self.assertEqual(list(self.target.parent.iterdir()), [])
+
     def test_cancel_before_reservation(self):
         with self.assertRaises(ExportCancelled):
             export_document(self.service, 5, "act", self.target, cancelled=True)
@@ -474,6 +487,94 @@ class RealServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(self.service.document_status(self.calc["id"], "act"), "current")
         self.assertEqual(self.service.document_status(self.calc["id"], "invoice"), "current")
         self.assertIn("11,0704", text_of(self.path("b").read_bytes()))
+
+    def test_export_signature_choice_preserves_stamp_line_and_settings(self):
+        from PIL import Image
+        from app.data import database as db
+
+        sign = Path(self.tmp.name) / "sign.png"
+        stamp = Path(self.tmp.name) / "stamp.png"
+        Image.new("RGB", (240, 60), "navy").save(sign)
+        Image.new("RGB", (90, 90), "blue").save(stamp)
+        settings = self.service.update_settings(signature_path=str(sign), stamp_path=str(stamp))
+
+        for kind in ("act", "invoice"):
+            with self.subTest(kind=kind):
+                signed = self.path(f"{kind}-signed")
+                unsigned = self.path(f"{kind}-unsigned")
+                export_document(self.service, self.calc["id"], kind, signed, include_signature=True)
+                export_document(self.service, self.calc["id"], kind, unsigned, include_signature=False)
+                signed_page = PdfReader(signed).pages[0]
+                unsigned_page = PdfReader(unsigned).pages[0]
+                self.assertCountEqual([image.image.size for image in signed_page.images],
+                                      [(240, 60), (90, 90)])
+                self.assertEqual([image.image.size for image in unsigned_page.images], [(90, 90)])
+                # Both signer lines are drawn at local y=14 in the signature block.
+                for page in (signed_page, unsigned_page):
+                    lines = [args for args, op in page.get_contents().operations
+                             if op == b"l" and args[1] == 14]
+                    self.assertEqual(len(lines), 2)
+                self.assertEqual(self.service.document_status(self.calc["id"], kind), "current")
+
+        with self.db.connection() as conn:
+            self.assertEqual(db.get_settings(conn), settings)
+
+    def test_overwriting_multipage_pdf_removes_only_the_signature_from_all_pages(self):
+        from PIL import Image
+
+        folder = Path(self.tmp.name)
+        sign, stamp = folder / "sign.png", folder / "stamp.png"
+        signature_pixel = (0, 0, 128, 180)
+        stamp_pixel = (220, 0, 0, 100)
+        Image.new("RGBA", (90, 90), signature_pixel).save(sign)
+        Image.new("RGBA", (90, 90), stamp_pixel).save(stamp)
+        self.service.update_settings(signature_path=str(sign), stamp_path=str(stamp))
+        self.service.update_tenant(
+            self.tenant["id"], name="Синтетическое юридическое лицо " * 130)
+
+        for kind in ("act", "invoice"):
+            path = self.path(kind)
+            for signed in (True, False):
+                with self.subTest(kind=kind, signed=signed):
+                    export_document(self.service, self.calc["id"], kind, path,
+                                    include_signature=signed, overwrite=not signed)
+                    pages = PdfReader(path).pages
+                    self.assertGreater(len(pages), 1)
+                    self.assertFalse(pages[0].images)
+                    pixels = [image.image.getpixel((0, 0)) for page in pages for image in page.images]
+                    self.assertCountEqual(pixels, [stamp_pixel, signature_pixel] if signed else [stamp_pixel])
+
+    def test_export_documents_applies_independent_choices_and_defaults_to_signature(self):
+        from PIL import Image
+
+        sign = Path(self.tmp.name) / "sign.png"
+        Image.new("RGB", (240, 60), "navy").save(sign)
+        self.service.update_settings(signature_path=str(sign))
+        kinds = ("act", "invoice")
+        for omitted in (None, *kinds):
+            with self.subTest(omitted=omitted):
+                paths = {kind: self.path(f"{kind}-{omitted}") for kind in kinds}
+                options = {} if omitted is None else {"include_signature": {omitted: False}}
+                result = export_documents(self.service, self.calc["id"], paths, **options)
+                self.assertEqual(result.failed, {})
+                for kind, path in paths.items():
+                    count = sum(len(page.images) for page in PdfReader(path).pages)
+                    self.assertEqual(count, int(kind != omitted))
+
+    def test_missing_or_corrupt_signature_is_validated_only_when_included(self):
+        sign = Path(self.tmp.name) / "sign.png"
+        for damaged in (False, True):
+            if damaged:
+                sign.write_bytes(b"not an image")
+            self.service.update_settings(signature_path=str(sign))
+            for kind in ("act", "invoice"):
+                with self.subTest(damaged=damaged, kind=kind):
+                    path = self.path(f"{kind}-{damaged}")
+                    with self.assertRaisesRegex(DocumentRenderError, "signature_path"):
+                        export_document(self.service, self.calc["id"], kind, path)
+                    self.assertFalse(path.exists())
+                    export_document(self.service, self.calc["id"], kind, path, include_signature=False)
+                    self.assertFalse(any(page.images for page in PdfReader(path).pages))
 
     def test_regeneration_uses_current_values_and_keeps_date(self):
         first = export_document(self.service, self.calc["id"], "act", self.path("a"),
@@ -1046,6 +1147,27 @@ class ChecksumRollbackRegressionTests(unittest.TestCase):
         self.assertEqual(exp._identity(self.target), before)
         self.assertNotEqual(self.target.read_bytes(), self.GENERATED)
 
+    def test_pdf_replaced_immediately_after_publication_is_never_marked_generated(self):
+        from app.documents import export as exp
+
+        self.target.write_bytes(b"OLD")
+        original_replace = exp.os.replace
+
+        def replace_and_edit(staged, destination):
+            original_replace(staged, destination)
+            if destination == self.target:
+                self._edit_without_metadata_change()
+
+        with patch.object(exp.os, "replace", side_effect=replace_and_edit), \
+             patch.dict(exp._RENDERERS, {"act": lambda _: self.GENERATED}):
+            with self.assertRaises(ExportError) as ctx:
+                export_document(self.service, 5, "act", self.target,
+                                overwrite=True, include_signature=False)
+        self.assertIn("содержимое файла не подтверждено", str(ctx.exception.__cause__))
+        self.assertEqual(self.target.read_bytes(), self.FOREIGN)
+        self.assertEqual(ctx.exception.backup_path.read_bytes(), b"OLD")
+        self.assertEqual(self.service.marked, [])
+
     def test_same_size_and_mtime_edit_before_rollback_preserves_user_pdf(self):
         self.target.write_bytes(b"OLD")
         self.service.fail_mark = True
@@ -1128,13 +1250,21 @@ class ChecksumRollbackRegressionTests(unittest.TestCase):
         self.target.write_bytes(b"OLD")
         self.service.fail_mark = True
         original_digest = exp._sha256_file
+        original_mark = self.service.mark_document_generated
+        mark_attempted = False
+
+        def mark_then_allow_checksum_failure(document_id, *, expected_revision):
+            nonlocal mark_attempted
+            mark_attempted = True
+            return original_mark(document_id, expected_revision=expected_revision)
 
         def fail_on_target(path):
-            if Path(path) == self.target:
+            if mark_attempted and Path(path) == self.target:
                 raise PermissionError("checksum unavailable")
             return original_digest(path)
 
-        with patch.object(exp, "_sha256_file", side_effect=fail_on_target), \
+        with patch.object(self.service, "mark_document_generated", side_effect=mark_then_allow_checksum_failure), \
+             patch.object(exp, "_sha256_file", side_effect=fail_on_target), \
              patch("app.documents.export._RENDERERS",
                    {"act": lambda _: self.GENERATED}):
             with self.assertRaises(ExportError) as ctx:
@@ -1178,7 +1308,6 @@ class ChecksumRollbackRegressionTests(unittest.TestCase):
         import os
 
         self.target.write_bytes(b"OLD")
-        self.service.fail_mark = True
 
         def corrupt_stage_before_publication():
             staged = list(self.target.parent.glob(".kontakt-pdf-*.tmp"))
@@ -1198,7 +1327,7 @@ class ChecksumRollbackRegressionTests(unittest.TestCase):
         self.assertTrue(err.recovery_failed)
         self.assertEqual(self.target.read_bytes(), self.FOREIGN)
         self.assertEqual(err.backup_path.read_bytes(), b"OLD")
-        self.assertIsInstance(err.__cause__, ValueError)
+        self.assertIn("содержимое файла не подтверждено", str(err.__cause__))
         self.assertEqual(self.service.marked, [])
 
 
